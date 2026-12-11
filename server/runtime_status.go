@@ -1,18 +1,22 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	goruntime "runtime"
 
-	"golang.org/x/net/context"
 	types "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
 // networkNotReadyReason is the reason reported when network is not ready.
 const networkNotReadyReason = "NetworkPluginNotReady"
 
-// Status returns the status of the runtime
-func (s *Server) Status(ctx context.Context, req *types.StatusRequest) (*types.StatusResponse, error) {
+// Status returns the status of the runtime.
+func (s *Server) Status(
+	ctx context.Context,
+	req *types.StatusRequest,
+) (*types.StatusResponse, error) {
 	runtimeCondition := &types.RuntimeCondition{
 		Type:   types.RuntimeReady,
 		Status: true,
@@ -35,51 +39,63 @@ func (s *Server) Status(ctx context.Context, req *types.StatusRequest) (*types.S
 				networkCondition,
 			},
 		},
+		Features: &types.RuntimeFeatures{
+			SupplementalGroupsPolicy:  true,
+			UserNamespacesHostNetwork: true,
+			MountOptions:              goruntime.GOOS == "linux",
+			SeccompProfileOci: s.config.OCISeccompProfilesSupported() &&
+				s.securityProfiles.Available(),
+		},
 	}
 
-	for name, runtime := range s.config.Runtimes {
-		makeRuntimeHandler := func(name string, rro, userns bool) *types.RuntimeHandler {
+	runtimes, defaultRuntime := s.config.RuntimeHandlers()
+	for name, runtime := range runtimes {
+		makeRuntimeHandler := func(name string, rro, userns, cgroupns bool) *types.RuntimeHandler {
 			return &types.RuntimeHandler{
 				Name: name,
 				Features: &types.RuntimeHandlerFeatures{
 					RecursiveReadOnlyMounts: rro,
 					UserNamespaces:          userns,
+					CgroupNamespaces:        cgroupns,
 				},
 			}
 		}
 
-		// TODO: enable when CRI-O implemented Recursive Read-only (RRO) mounts
-		// rro := runtime.RuntimeSupportsMountFlag("rro")
-		rro := false
-
+		rro := runtime.RuntimeSupportsRROMounts()
 		userns := runtime.RuntimeSupportsIDMap()
-		h := makeRuntimeHandler(name, rro, userns)
+		cgroupns := runtime.RuntimeSupportsCgroupNamespace()
+		h := makeRuntimeHandler(name, rro, userns, cgroupns)
 		resp.RuntimeHandlers = append(resp.RuntimeHandlers, h)
 
 		// if it is the default runtime, also add it with an empty name
-		if name == s.config.DefaultRuntime {
-			h := makeRuntimeHandler("", rro, userns)
+		if name == defaultRuntime {
+			h := makeRuntimeHandler("", rro, userns, cgroupns)
 			resp.RuntimeHandlers = append(resp.RuntimeHandlers, h)
 		}
 	}
 
-	if req.Verbose {
+	if req.GetVerbose() {
 		info, err := s.createRuntimeInfo()
 		if err != nil {
 			return nil, fmt.Errorf("creating runtime info: %w", err)
 		}
+
 		resp.Info = info
 	}
+
 	return resp, nil
 }
 
 func (s *Server) createRuntimeInfo() (map[string]string, error) {
-	config := map[string]interface{}{
-		"sandboxImage": s.config.ImageConfig.PauseImage,
+	config := map[string]any{
+		"sandboxImage": s.config.PauseImage,
+		"crio":         s.config.RuntimeConfig,
 	}
+
 	bytes, err := json.Marshal(config)
 	if err != nil {
 		return nil, fmt.Errorf("marshal data: %w", err)
 	}
+
 	return map[string]string{"config": string(bytes)}, nil
 }
