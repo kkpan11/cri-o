@@ -1,12 +1,14 @@
 {
   "url": "https://github.com/nixos/nixpkgs",
-  "rev": "953cb16a5e703be81cf2ce4fee32465c83c80b11",
-  "date": "2024-02-27T09:43:41-03:00",
-  "path": "/nix/store/sdwwm4vljzmv99livrir8nn5ivycl1ly-nixpkgs",
-  "sha256": "1jygmskxrg2jb01mp5g79q431pvp3iw30qxrdixj4nj7rh6424in",
-  "hash": "sha256-NhJBDMxHWiJ7bLljMHgcd98wCE7nlVsDWFK83Keuz8s=",
+  "rev": "0bc6bf5dd9e26313d9ad26801fe4fc8ef8231f16",
+  "date": "2026-12-13T10:40:00Z",
+  "path": "/nix/store/72q07b33xfg3ijc0mvq64y50f0rgkiaw-nixpkgs",
+  "sha256": "0fff4mdjbjmrgbcvdw78hn43mgqpa8im31nr00p2y1678zn2cf8x",
+  "hash": "sha256-HTkm7EfHBC8uANmGUSNSF786iIXo8LbZernKJVslzjk=",
   "fetchLFS": false,
   "fetchSubmodules": false,
   "deepClone": false,
-  "leaveDotGit": false
+  "fetchTags": false,
+  "leaveDotGit": false,
+  "rootDir": ""
 }
