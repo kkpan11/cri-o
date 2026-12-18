@@ -1,30 +1,72 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-. /etc/os-release
-CRIU_REPO="https://download.opensuse.org/repositories/devel:/tools:/criu/xUbuntu_$VERSION_ID"
+# Packages needed to run the integration tests. The CRI-O and test binaries
+# link against libgpgme and libseccomp, crun as built by
+# scripts/github-actions-setup against the others.
+RUNTIME_PACKAGES=(
+    conmon
+    libcap-dev
+    libglib2.0-dev
+    libgpgme11-dev
+    libjson-c-dev
+    libseccomp-dev
+    libsystemd-dev
+    socat
+)
 
-curl -fSsL $CRIU_REPO/Release.key | sudo apt-key add -
-echo "deb $CRIU_REPO/ /" | sudo tee /etc/apt/sources.list.d/criu.list
-
-sudo apt update
-sudo apt install -y \
-    conmon \
-    criu \
-    libaio-dev \
-    libapparmor-dev \
-    libbtrfs-dev \
-    libcap-dev \
-    libdevmapper-dev \
-    libfuse-dev \
-    libgpgme11-dev \
-    libnet1-dev \
-    libnl-3-dev \
-    libprotobuf-c-dev \
-    libprotobuf-dev \
-    libseccomp-dev \
-    libsystemd-dev \
-    libudev-dev \
-    sed \
-    socat \
+# Packages only needed to build and unit test CRI-O. The integration tests use
+# criu only for checkpoint tests, which require runc.
+BUILD_PACKAGES=(
+    autoconf
+    automake
+    criu
+    libaio-dev
+    libapparmor-dev
+    libbtrfs-dev
+    libdevmapper-dev
+    libfuse-dev
+    libnet1-dev
+    libnl-3-dev
+    libprotobuf-c-dev
+    libprotobuf-dev
+    libtool
+    libudev-dev
+    libyajl-dev
+    make
+    sed
     uuid-dev
+    wget
+)
+
+PACKAGES=("${RUNTIME_PACKAGES[@]}")
+if [[ "${1:-}" != runtime ]]; then
+    PACKAGES+=("${BUILD_PACKAGES[@]}")
+
+    . /etc/os-release
+    CRIU_REPO="https://download.opensuse.org/repositories/devel:/tools:/criu/xUbuntu_$VERSION_ID"
+
+    sudo install -d -m 0755 /etc/apt/keyrings
+    curl -fSsL "$CRIU_REPO/Release.key" | sudo tee /etc/apt/keyrings/criu.asc >/dev/null
+    sudo chmod 0644 /etc/apt/keyrings/criu.asc
+    echo "deb [signed-by=/etc/apt/keyrings/criu.asc] $CRIU_REPO/ /" | sudo tee /etc/apt/sources.list.d/criu.list
+fi
+
+# apt-get update exits 100 when one index fails, even though it keeps the rest.
+# The Ubuntu ports CDN sometimes serves a stale Packages file, so retry and then
+# let the install below fail loudly if the indexes really are unusable.
+apt_retry() {
+    local attempt
+    for attempt in 1 2 3; do
+        "$@" && return 0
+        echo "apt failed (attempt ${attempt}/3), retrying in $((attempt * 15))s" >&2
+        sleep $((attempt * 15))
+    done
+    return 1
+}
+
+if ! apt_retry sudo apt-get -o Acquire::Retries=3 update; then
+    echo "::warning::apt-get update failed after 3 attempts, continuing with cached indexes" >&2
+fi
+
+sudo apt-get -o Acquire::Retries=3 install -y "${PACKAGES[@]}"

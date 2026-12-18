@@ -92,11 +92,15 @@ placeholder for the tag:
 sudo crictl images --digests
 ```
 
+<!-- markdownlint-disable MD013 -->
+
 ```text
 IMAGE                               TAG       DIGEST           IMAGE ID         SIZE
 quay.io/saschagrunert/hello-world   <none>    2403474085c1e    14c28051b743c    5.88MB
 quay.io/saschagrunert/hello-world   latest    ca810c5740f66    d1165f2212346    17.7kB
 ```
+
+<!-- markdownlint-enable MD013 -->
 
 The `kubelet` is still able to list the image by its digest, which could be
 referenced by a Kubernetes container:
@@ -147,6 +151,18 @@ single digest entry:
   "sizeBytes": 5850080
 }
 ```
+
+## Container `imageRef`
+
+The `imageRef` of a container (which the kubelet reports as `imageID` in the
+Pod status) is a repo digest of the image used. If the same image was pulled
+from several repositories, for example through two registry endpoints, it has
+one repo digest per repository. CRI-O then prefers the one matching the
+`user_specified_image` of the container: an exact `repo@digest` match first,
+then the same repository. Without a match, or if `user_specified_image` is a
+short name (which CRI-O may have resolved through any search registry or
+alias), the alphabetically first repo digest is used. The digest is best
+effort if several manifests of the same image were pulled from one repository.
 
 [0]: https://github.com/kubernetes/cri-api/blob/ca4df7a/pkg/apis/runtime/v1/api.proto
 [1]: https://github.com/cri-o/cri-o/blob/main/server/image_list.go#L31

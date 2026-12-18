@@ -4,15 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
-	istorage "github.com/containers/image/v5/storage"
-	"github.com/containers/image/v5/types"
-	"github.com/containers/storage"
-	"github.com/cri-o/cri-o/internal/log"
 	json "github.com/json-iterator/go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/sirupsen/logrus"
+	istorage "go.podman.io/image/v5/storage"
+	"go.podman.io/image/v5/types"
+	"go.podman.io/storage"
+
+	"github.com/cri-o/cri-o/internal/log"
 )
 
 var (
@@ -66,7 +68,16 @@ type RuntimeServer interface {
 	// with the pod's infrastructure container having the same value for
 	// both its pod's ID and its container ID.
 	// Pointer arguments can be nil.  All other arguments are required.
-	CreatePodSandbox(systemContext *types.SystemContext, podName, podID string, pauseImage RegistryImageReference, imageAuthFile, containerName, metadataName, uid, namespace string, attempt uint32, idMappingsOptions *storage.IDMappingOptions, labelOptions []string, privileged bool) (ContainerInfo, error)
+	CreatePodSandbox(
+		systemContext *types.SystemContext,
+		podName, podID string,
+		pauseImage RegistryImageReference,
+		imageAuthFile, containerName, metadataName, uid, namespace string,
+		attempt uint32,
+		idMappingsOptions *storage.IDMappingOptions,
+		labelOptions []string,
+		privileged bool,
+	) (ContainerInfo, error)
 
 	// GetContainerMetadata returns the metadata we've stored for a container.
 	GetContainerMetadata(idOrName string) (RuntimeContainerMetadata, error)
@@ -76,16 +87,41 @@ type RuntimeServer interface {
 	// CreateContainer creates a container with the specified ID.
 	// Pointer arguments can be nil.
 	// All other arguments are required.
-	CreateContainer(systemContext *types.SystemContext, podName, podID, userRequestedImage string, imageID StorageImageID, containerName, containerID, metadataName string, attempt uint32, idMappingsOptions *storage.IDMappingOptions, labelOptions []string, privileged bool) (ContainerInfo, error)
+	CreateContainer(
+		systemContext *types.SystemContext,
+		podName, podID, userRequestedImage string,
+		imageID StorageImageID,
+		containerName, containerID, metadataName string,
+		attempt uint32,
+		idMappingsOptions *storage.IDMappingOptions,
+		labelOptions []string,
+		privileged bool,
+	) (ContainerInfo, error)
 	// DeleteContainer deletes a container, unmounting it first if need be.
+	// Image volumes created for the container get deleted as well.
 	DeleteContainer(ctx context.Context, idOrName string) error
+
+	// CreateImageVolume mounts the image read-only by using the provided ID
+	// mappings and mount label, and returns the location of the mount. The
+	// image volume belongs to the container referenced by containerID and
+	// gets unmounted and deleted together with it. The root directory of
+	// the mount is owned by the root of the ID mappings, independent of its
+	// owner in the image.
+	// Pointer arguments can be nil. All other arguments are required.
+	CreateImageVolume(
+		podName, podID, containerID string,
+		imageID StorageImageID,
+		idMappingsOptions *storage.IDMappingOptions,
+		mountLabel string,
+	) (string, error)
 
 	// StartContainer makes sure a container's filesystem is mounted, and
 	// returns the location of its root filesystem, which is not guaranteed
 	// by lower-level drivers to never change.
 	StartContainer(idOrName string) (string, error)
-	// StopContainer attempts to unmount a container's root filesystem,
-	// freeing up any kernel resources which may be limited.
+	// StopContainer attempts to unmount a container's root filesystem and
+	// its image volumes, freeing up any kernel resources which may be
+	// limited.
 	StopContainer(ctx context.Context, idOrName string) error
 
 	// GetWorkDir returns the path of a nonvolatile directory on the
@@ -129,6 +165,10 @@ type RuntimeContainerMetadata struct {
 	// Pod is true if this is the pod's infrastructure container.
 	Pod        bool `json:"pod,omitempty"`        // Applicable to both PodSandboxes and Containers
 	Privileged bool `json:"privileged,omitempty"` // Applicable to both PodSandboxes and Containers
+	// ImageVolumeOf is the ID of the container using this container as an
+	// image volume. Image volumes are neither pod sandboxes nor containers
+	// from the CRI point of view.
+	ImageVolumeOf string `json:"image-volume-of,omitempty"`
 }
 
 // SetMountLabel updates the mount label held by a RuntimeContainerMetadata
@@ -157,10 +197,17 @@ type runtimeContainerMetadataTemplate struct {
 	privileged   bool   // Applicable to both PodSandboxes and Containers
 }
 
-func (r *runtimeService) createContainerOrPodSandbox(systemContext *types.SystemContext, containerID string, template *runtimeContainerMetadataTemplate, idMappingsOptions *storage.IDMappingOptions, labelOptions []string) (ci ContainerInfo, retErr error) {
+func (r *runtimeService) createContainerOrPodSandbox(
+	systemContext *types.SystemContext,
+	containerID string,
+	template *runtimeContainerMetadataTemplate,
+	idMappingsOptions *storage.IDMappingOptions,
+	labelOptions []string,
+) (ci ContainerInfo, retErr error) {
 	if template.podName == "" || template.podID == "" {
 		return ContainerInfo{}, ErrInvalidPodName
 	}
+
 	if template.containerName == "" {
 		return ContainerInfo{}, ErrInvalidContainerName
 	}
@@ -187,14 +234,20 @@ func (r *runtimeService) createContainerOrPodSandbox(systemContext *types.System
 
 	// Pull out a copy of the image's configuration.
 	// Ideally we would call imageID.imageRef(r.storageImageServer), but storageImageServer does not have access to private data.
-	ref, err := istorage.Transport.NewStoreReference(r.storageImageServer.GetStore(), nil, template.imageID.privateID)
+	ref, err := istorage.Transport.NewStoreReference(
+		r.storageImageServer.GetStore(),
+		nil,
+		template.imageID.privateID,
+	)
 	if err != nil {
 		return ContainerInfo{}, err
 	}
+
 	image, err := ref.NewImage(r.ctx, systemContext)
 	if err != nil {
 		return ContainerInfo{}, err
 	}
+
 	defer image.Close()
 
 	imageConfig, err := image.OCIConfig(r.ctx)
@@ -204,6 +257,7 @@ func (r *runtimeService) createContainerOrPodSandbox(systemContext *types.System
 
 	metadata.Pod = (containerID == metadata.PodID) // Or should this be hard-coded in callers? The caller should know whether it is creating the infra container.
 	metadata.CreatedAt = time.Now().Unix()
+
 	mdata, err := json.Marshal(&metadata)
 	if err != nil {
 		return ContainerInfo{}, err
@@ -222,19 +276,34 @@ func (r *runtimeService) createContainerOrPodSandbox(systemContext *types.System
 	if idMappingsOptions != nil {
 		coptions.IDMappingOptions = *idMappingsOptions
 	}
-	container, err := r.storageImageServer.GetStore().CreateContainer(containerID, names, template.imageID.privateID, "", string(mdata), &coptions)
+
+	container, err := r.storageImageServer.GetStore().
+		CreateContainer(containerID, names, template.imageID.privateID, "", string(mdata), &coptions)
 	if err != nil {
 		if metadata.Pod {
-			logrus.Debugf("Failed to create pod sandbox %s(%s): %v", metadata.PodName, metadata.PodID, err)
+			logrus.Debugf(
+				"Failed to create pod sandbox %s(%s): %v",
+				metadata.PodName,
+				metadata.PodID,
+				err,
+			)
 		} else {
-			logrus.Debugf("Failed to create container %s(%s): %v", metadata.ContainerName, containerID, err)
+			logrus.Debugf(
+				"Failed to create container %s(%s): %v",
+				metadata.ContainerName,
+				containerID,
+				err,
+			)
 		}
+
 		return ContainerInfo{}, err
 	}
+
 	if idMappingsOptions != nil {
 		idMappingsOptions.UIDMap = container.UIDMap
 		idMappingsOptions.GIDMap = container.GIDMap
 	}
+
 	if metadata.Pod {
 		logrus.Debugf("Created pod sandbox %q", container.ID)
 	} else {
@@ -247,12 +316,18 @@ func (r *runtimeService) createContainerOrPodSandbox(systemContext *types.System
 		if retErr != nil {
 			if err2 := r.storageImageServer.GetStore().DeleteContainer(container.ID); err2 != nil {
 				if metadata.Pod {
-					logrus.Debugf("%v deleting partially-created pod sandbox %q", err2, container.ID)
+					logrus.Debugf(
+						"%v deleting partially-created pod sandbox %q",
+						err2,
+						container.ID,
+					)
 				} else {
 					logrus.Debugf("%v deleting partially-created container %q", err2, container.ID)
 				}
+
 				return
 			}
+
 			logrus.Debugf("Deleted partially-created container %q", container.ID)
 		}
 	}()
@@ -260,6 +335,7 @@ func (r *runtimeService) createContainerOrPodSandbox(systemContext *types.System
 	// Add a name to the container's layer so that it's easier to follow
 	// what's going on if we're just looking at the storage-eye view of things.
 	layerName := metadata.ContainerName + "-layer"
+
 	err = r.storageImageServer.GetStore().AddNames(container.LayerID, []string{layerName})
 	if err != nil {
 		return ContainerInfo{}, err
@@ -270,6 +346,7 @@ func (r *runtimeService) createContainerOrPodSandbox(systemContext *types.System
 	if err != nil {
 		return ContainerInfo{}, err
 	}
+
 	if metadata.Pod {
 		logrus.Debugf("Pod sandbox %q has work directory %q", container.ID, containerDir)
 	} else {
@@ -280,6 +357,7 @@ func (r *runtimeService) createContainerOrPodSandbox(systemContext *types.System
 	if err != nil {
 		return ContainerInfo{}, err
 	}
+
 	if metadata.Pod {
 		logrus.Debugf("Pod sandbox %q has run directory %q", container.ID, containerRunDir)
 	} else {
@@ -298,41 +376,72 @@ func (r *runtimeService) createContainerOrPodSandbox(systemContext *types.System
 	}, nil
 }
 
-func (r *runtimeService) CreatePodSandbox(systemContext *types.SystemContext, podName, podID string, pauseImage RegistryImageReference, imageAuthFile, containerName, metadataName, uid, namespace string, attempt uint32, idMappingsOptions *storage.IDMappingOptions, labelOptions []string, privileged bool) (ContainerInfo, error) {
+func (r *runtimeService) CreatePodSandbox(
+	systemContext *types.SystemContext,
+	podName, podID string,
+	pauseImage RegistryImageReference,
+	imageAuthFile, containerName, metadataName, uid, namespace string,
+	attempt uint32,
+	idMappingsOptions *storage.IDMappingOptions,
+	labelOptions []string,
+	privileged bool,
+) (ContainerInfo, error) {
 	// Check if we have the specified image.
 	var ref types.ImageReference
-	ref, err := istorage.Transport.NewStoreReference(r.storageImageServer.GetStore(), pauseImage.Raw(), "")
+
+	ref, err := istorage.Transport.NewStoreReference(
+		r.storageImageServer.GetStore(),
+		pauseImage.Raw(),
+		"",
+	)
 	if err != nil {
 		return ContainerInfo{}, err
 	}
+
 	_, img, err := r.storageTransport.ResolveReference(ref)
-	if err != nil && errors.Is(err, istorage.ErrNoSuchImage) {
+	if err != nil {
+		if !errors.Is(err, istorage.ErrNoSuchImage) {
+			return ContainerInfo{}, err
+		}
+
 		logrus.Debugf("Couldn't find image %q, retrieving it", pauseImage)
+
 		sourceCtx := types.SystemContext{}
 		if systemContext != nil {
 			sourceCtx = *systemContext // A shallow copy
 		}
+
 		if imageAuthFile != "" {
 			sourceCtx.AuthFilePath = imageAuthFile
 		}
-		ref, err = r.storageImageServer.PullImage(context.Background(), pauseImage, &ImageCopyOptions{
-			SourceCtx:      &sourceCtx,
-			DestinationCtx: systemContext,
-		})
+
+		pulledRef, err := r.storageImageServer.PullImage(
+			context.Background(),
+			pauseImage,
+			&ImageCopyOptions{
+				SourceCtx:      &sourceCtx,
+				DestinationCtx: systemContext,
+			},
+		)
 		if err != nil {
 			return ContainerInfo{}, err
 		}
+
+		ref, err := istorage.Transport.NewStoreReference(
+			r.storageImageServer.GetStore(),
+			pulledRef.Raw(),
+			"",
+		)
+		if err != nil {
+			return ContainerInfo{}, err
+		}
+
 		_, img, err = r.storageTransport.ResolveReference(ref)
 		if err != nil {
 			return ContainerInfo{}, err
 		}
+
 		logrus.Debugf("Successfully pulled image %q", pauseImage)
-	}
-	if err != nil {
-		if errors.Is(err, istorage.ErrNoSuchImage) {
-			return ContainerInfo{}, fmt.Errorf("image %q not present in image store", pauseImage)
-		}
-		return ContainerInfo{}, err
 	}
 
 	// Resolve the image ID.
@@ -352,30 +461,47 @@ func (r *runtimeService) CreatePodSandbox(systemContext *types.SystemContext, po
 	}, idMappingsOptions, labelOptions)
 }
 
-func (r *runtimeService) CreateContainer(systemContext *types.SystemContext, podName, podID, userRequestedImage string, imageID StorageImageID, containerName, containerID, metadataName string, attempt uint32, idMappingsOptions *storage.IDMappingOptions, labelOptions []string, privileged bool) (ContainerInfo, error) {
-	return r.createContainerOrPodSandbox(systemContext, containerID, &runtimeContainerMetadataTemplate{
-		podName:            podName,
-		podID:              podID,
-		userRequestedImage: userRequestedImage,
-		imageID:            imageID,
-		containerName:      containerName,
-		metadataName:       metadataName,
-		uid:                "",
-		namespace:          "",
-		attempt:            attempt,
-		privileged:         privileged,
-	}, idMappingsOptions, labelOptions)
+func (r *runtimeService) CreateContainer(
+	systemContext *types.SystemContext,
+	podName, podID, userRequestedImage string,
+	imageID StorageImageID,
+	containerName, containerID, metadataName string,
+	attempt uint32,
+	idMappingsOptions *storage.IDMappingOptions,
+	labelOptions []string,
+	privileged bool,
+) (ContainerInfo, error) {
+	return r.createContainerOrPodSandbox(
+		systemContext,
+		containerID,
+		&runtimeContainerMetadataTemplate{
+			podName:            podName,
+			podID:              podID,
+			userRequestedImage: userRequestedImage,
+			imageID:            imageID,
+			containerName:      containerName,
+			metadataName:       metadataName,
+			uid:                "",
+			namespace:          "",
+			attempt:            attempt,
+			privileged:         privileged,
+		},
+		idMappingsOptions,
+		labelOptions,
+	)
 }
 
 func (r *runtimeService) deleteLayerIfMapped(imageID, layerID string) {
 	if layerID == "" {
 		return
 	}
+
 	store := r.storageImageServer.GetStore()
 
 	image, err := store.Image(imageID)
 	if err != nil {
 		logrus.Debugf("Failed to retrieve image %q: %v", imageID, err)
+
 		return
 	}
 
@@ -384,63 +510,100 @@ func (r *runtimeService) deleteLayerIfMapped(imageID, layerID string) {
 	if image.TopLayer == layerID {
 		return
 	}
-	for _, ml := range image.MappedTopLayers {
-		if ml == layerID {
-			// if the layer is used by other containers, DeleteLayer
-			// will fail.
-			store.DeleteLayer(layerID) // nolint: errcheck
-			return
-		}
+
+	if slices.Contains(image.MappedTopLayers, layerID) {
+		// if the layer is used by other containers, DeleteLayer
+		// will fail.
+		store.DeleteLayer( //nolint:errcheck // best effort cleanup
+			layerID,
+		)
+
+		return
 	}
 }
 
 func (r *runtimeService) DeleteContainer(ctx context.Context, idOrName string) error {
 	ctx, span := log.StartSpan(ctx)
 	defer span.End()
+
 	if idOrName == "" {
 		return ErrInvalidContainerID
 	}
+
 	container, err := r.storageImageServer.GetStore().Container(idOrName)
 	// Already deleted
 	if errors.Is(err, storage.ErrContainerUnknown) {
 		return nil
 	}
+
 	if err != nil {
 		return err
 	}
+
+	// Delete the image volumes first, so that a failure can be retried by
+	// deleting the container again.
+	volumes, err := r.imageVolumes(container.ID)
+	if err != nil {
+		return fmt.Errorf("get image volumes of container %s: %w", container.ID, err)
+	}
+
+	// The names of the remaining image volumes have to stay consecutive if
+	// the deletion fails.
+	for _, volume := range slices.Backward(volumes) {
+		if err := r.deleteContainer(ctx, volume); err != nil {
+			return fmt.Errorf("delete image volume %s: %w", volume.ID, err)
+		}
+	}
+
+	return r.deleteContainer(ctx, container)
+}
+
+func (r *runtimeService) deleteContainer(ctx context.Context, container *storage.Container) error {
 	layer, err := r.storageImageServer.GetStore().Layer(container.LayerID)
 	if err != nil {
 		log.Debugf(ctx, "Failed to retrieve layer %q: %v", container.LayerID, err)
 	}
+
 	err = r.storageImageServer.GetStore().DeleteContainer(container.ID)
 	if err != nil {
 		log.Debugf(ctx, "Failed to delete container %q: %v", container.ID, err)
+
 		return err
 	}
+
 	if layer != nil {
 		r.deleteLayerIfMapped(container.ImageID, layer.Parent)
 	}
+
 	return nil
 }
 
-func (r *runtimeService) SetContainerMetadata(idOrName string, metadata *RuntimeContainerMetadata) error {
+func (r *runtimeService) SetContainerMetadata(
+	idOrName string,
+	metadata *RuntimeContainerMetadata,
+) error {
 	mdata, err := json.Marshal(&metadata)
 	if err != nil {
 		logrus.Debugf("Failed to encode metadata for %q: %v", idOrName, err)
+
 		return err
 	}
+
 	return r.storageImageServer.GetStore().SetMetadata(idOrName, string(mdata))
 }
 
 func (r *runtimeService) GetContainerMetadata(idOrName string) (RuntimeContainerMetadata, error) {
 	metadata := RuntimeContainerMetadata{}
+
 	mdata, err := r.storageImageServer.GetStore().Metadata(idOrName)
 	if err != nil {
 		return metadata, err
 	}
+
 	if err := json.Unmarshal([]byte(mdata), &metadata); err != nil {
 		return metadata, err
 	}
+
 	return metadata, nil
 }
 
@@ -450,49 +613,64 @@ func (r *runtimeService) StartContainer(idOrName string) (string, error) {
 		if errors.Is(err, storage.ErrContainerUnknown) {
 			return "", ErrInvalidContainerID
 		}
+
 		return "", err
 	}
+
 	metadata := RuntimeContainerMetadata{}
 	if err := json.Unmarshal([]byte(container.Metadata), &metadata); err != nil {
 		return "", err
 	}
+
 	mountPoint, err := r.storageImageServer.GetStore().Mount(container.ID, metadata.MountLabel)
 	if err != nil {
 		logrus.Debugf("Failed to mount container %q: %v", container.ID, err)
+
 		return "", err
 	}
+
 	logrus.Debugf("Mounted container %q at %q", container.ID, mountPoint)
+
 	return mountPoint, nil
 }
 
 func (r *runtimeService) StopContainer(ctx context.Context, idOrName string) error {
 	ctx, span := log.StartSpan(ctx)
 	defer span.End()
+
 	if idOrName == "" {
 		return ErrInvalidContainerID
 	}
+
 	container, err := r.storageImageServer.GetStore().Container(idOrName)
 	if err != nil {
 		if errors.Is(err, storage.ErrContainerUnknown) {
 			log.Infof(ctx, "Container %s not known, assuming it got already removed", idOrName)
+
 			return nil
 		}
 
 		log.Warnf(ctx, "Failed to get container %s: %v", idOrName, err)
+
 		return err
 	}
+
+	r.unmountImageVolumes(ctx, container.ID)
 
 	if _, err := r.storageImageServer.GetStore().Unmount(container.ID, true); err != nil {
 		if errors.Is(err, storage.ErrLayerUnknown) {
 			log.Infof(ctx, "Layer for container %s not known", container.ID)
+
 			return nil
 		}
 
 		log.Warnf(ctx, "Failed to unmount container %s: %v", container.ID, err)
+
 		return err
 	}
 
 	log.Debugf(ctx, "Unmounted container %s", container.ID)
+
 	return nil
 }
 
@@ -502,8 +680,10 @@ func (r *runtimeService) GetWorkDir(id string) (string, error) {
 		if errors.Is(err, storage.ErrContainerUnknown) {
 			return "", ErrInvalidContainerID
 		}
+
 		return "", err
 	}
+
 	return r.storageImageServer.GetStore().ContainerDirectory(container.ID)
 }
 
@@ -513,18 +693,25 @@ func (r *runtimeService) GetRunDir(id string) (string, error) {
 		if errors.Is(err, storage.ErrContainerUnknown) {
 			return "", ErrInvalidContainerID
 		}
+
 		return "", err
 	}
+
 	return r.storageImageServer.GetStore().ContainerRunDirectory(container.ID)
 }
 
 // GetRuntimeService returns a RuntimeServer that uses the passed-in image
 // service to pull and manage images, and its store to manage containers based
 // on those images.
-func GetRuntimeService(ctx context.Context, storageImageServer ImageServer, storageTransport StorageTransport) RuntimeServer {
+func GetRuntimeService(
+	ctx context.Context,
+	storageImageServer ImageServer,
+	storageTransport StorageTransport,
+) RuntimeServer {
 	if storageTransport == nil {
 		storageTransport = nativeStorageTransport{}
 	}
+
 	return &runtimeService{
 		storageImageServer: storageImageServer,
 		storageTransport:   storageTransport,

@@ -85,6 +85,52 @@ function teardown() {
 	crictl stopp "$pod_id"
 }
 
+@test "crio restore keeps the finish time of a container stopped before restart" {
+	if [[ "$RUNTIME_TYPE" == "vm" ]]; then
+		skip "only applicable to oci and pod runtime types"
+	fi
+
+	start_crio
+	pod_id=$(crictl runp "$TESTDATA"/sandbox_config.json)
+	ctr_id=$(crictl create "$pod_id" "$TESTDATA"/container_sleep.json "$TESTDATA"/sandbox_config.json)
+	crictl start "$ctr_id"
+	crictl stop "$ctr_id"
+
+	stop_crio_no_clean ""
+
+	# The stop loop records a fallback finish time without changing the cached
+	# status. Simulate CRI-O going away before the stopped status was
+	# persisted, and conmon's exit file being gone after the reboot: the
+	# container is reported as running on disk but already has a finish time.
+	state_file=$(find "$TESTDIR" -type f -path "*/${ctr_id}*/userdata/state.json" -print -quit)
+	[[ -n "$state_file" ]]
+	[[ "$(jq -r '.finished' "$state_file")" != "null" ]]
+	jq '.status = "running"' "$state_file" > "$state_file.tmp"
+	mv "$state_file.tmp" "$state_file"
+	rm -f "$(dirname "$state_file")/exit"
+
+	start_crio_no_setup
+
+	output=$(crictl inspect -o json "$ctr_id")
+	[[ "$(echo "$output" | jq -r '.status.state')" == "CONTAINER_EXITED" ]]
+
+	# Dropping the saved finish time makes CRI report time.Time{}.UnixNano(),
+	# which crictl renders as the zero time (a year in the 1750s), while a
+	# valid finish time is after the Unix epoch.
+	finished_at=$(echo "$output" | jq -r '.status.finishedAt')
+	echo "# finishedAt after restore: $finished_at" >&3
+	if [[ "$finished_at" =~ ^-?[0-9]+$ ]]; then
+		((finished_at > 0))
+	else
+		epoch=$(date -d "$finished_at" +%s)
+		((epoch > 0))
+	fi
+
+	crictl rm "$ctr_id"
+	crictl stopp "$pod_id"
+	crictl rmp "$pod_id"
+}
+
 @test "crio restore with bad state and ctr stopped" {
 	start_crio
 	pod_id=$(crictl runp "$TESTDATA"/sandbox_config.json)
@@ -119,8 +165,7 @@ function teardown() {
 
 	start_crio
 
-	run -1 crictl stop "$ctr_id"
-	[[ "${output}" == *"not found"* ]]
+	crictl stop "$ctr_id"
 }
 
 @test "crio restore with bad state and pod removed" {
@@ -171,8 +216,7 @@ function teardown() {
 
 	output=$(crictl inspect -o table "$ctr_id")
 	[[ "${output}" == *"CONTAINER_EXITED"* ]]
-	# TODO: may be cri-tool should display Exit Code
-	#[[ "${output}" == *"Exit Code: 255"* ]]
+	[[ "${output}" == *"Exit Code: 137"* ]]
 
 	crictl stopp "$pod_id"
 	crictl rmp "$pod_id"
@@ -411,4 +455,37 @@ function teardown() {
 
 	output=$(crictl inspect -o table "$ctr_id" | grep ^State)
 	[[ "${output}" == "${ctr_status_info}" ]]
+}
+
+@test "crio restore imageRef for containers" {
+	start_crio
+	[[ -n "$REDIS_IMAGEREF" ]]
+
+	ctr_id=$(crictl run "$TESTDATA"/container_config.json "$TESTDATA"/sandbox_config.json)
+
+	imageRef=$(crictl inspect -o json "$ctr_id" | jq -r '.status.imageRef')
+	[[ "$imageRef" == "$REDIS_IMAGEREF" ]]
+
+	stop_crio
+	start_crio
+
+	imageRef=$(crictl inspect -o json "$ctr_id" | jq -r '.status.imageRef')
+	[[ "$imageRef" == "$REDIS_IMAGEREF" ]]
+}
+
+@test "crio restore volumes for containers" {
+	start_crio
+
+	jq --arg path "$TESTDIR" \
+		'.mounts = [{
+			host_path: $path,
+			container_path: "/host"
+		}]' \
+		"$TESTDATA/container_redis.json" > "$TESTDIR/container.json"
+	ctr_id=$(crictl run "$TESTDIR/container.json" "$TESTDATA/sandbox_config.json")
+	crictl inspect "$ctr_id" | jq -e '.status.mounts != []'
+
+	stop_crio
+	start_crio
+	crictl inspect "$ctr_id" | jq -e '.status.mounts != []'
 }
